@@ -626,8 +626,9 @@ _LLM_PROVIDERS = {
         "reasoning": "openrouter_extra_body", "use_proxy_default": False
     },
     "OpenCode Go": {
-        "base_url": "https://opencode.ai/zen/go/v1", "key_field": "opencode_key",
+        "base_url": "https://opencode.ai/inference/go/openai/v1", "key_field": "opencode_key",
         "env_var": "OPENCODE_API_KEY", "catalog": "openai_generic",
+        "catalog_url": "https://opencode.ai/inference/go/v1/models",
         "reasoning": "none", "use_proxy_default": False
     },
     "CommandCode": {
@@ -804,6 +805,27 @@ def _guest_free_model_guard(app_instance, provider, model):
         pass
     return model
 
+# v2.7.3: зеркало ID текущего диалога для заголовка x-opencode-session (подписка OpenCode Go
+# отклоняет chat/completions без него — 400 missing_session_id, инцидент 2026-12-15).
+# Инициализация uuid4: фоновые вызовы до App.__init__ тоже имеют стабильный ID.
+_OPENCODE_SESSION_LOCK = threading.Lock()
+_OPENCODE_SESSION_STATE = {"id": str(uuid.uuid4())}
+
+def set_opencode_session_id(sid):
+    with _OPENCODE_SESSION_LOCK:
+        _OPENCODE_SESSION_STATE["id"] = str(sid or uuid.uuid4())
+
+def _opencode_session_id():
+    with _OPENCODE_SESSION_LOCK:
+        return _OPENCODE_SESSION_STATE["id"]
+
+def _smk_user_agent():
+    # Go требует представляться своим именем, а не «OpenAI/Python …»
+    try:
+        return "SMK-Agent/" + APP_VERSION.split()[0].lstrip("v")
+    except Exception:
+        return "SMK-Agent/dev"
+
 _CHAT_CLIENT_LOCK = threading.Lock()
 _CHAT_CLIENT_CACHE = {"client": None, "sig": None}
 
@@ -832,11 +854,20 @@ def get_chat_llm_client(role=None):
     proxy_url = None
     if use_proxy:
         proxy_url = f"socks5h://{local.get('proxy_host', '127.0.0.1')}:{local.get('proxy_port', '2080')}"
-    sig = (provider, base_url, api_key, proxy_url)
+    # v2.7.3: OpenCode Go требует x-opencode-session (стабильный ID диалога) и свой User-Agent
+    default_headers = None
+    if provider == "OpenCode Go":
+        default_headers = {
+            "x-opencode-session": _opencode_session_id(),
+            "User-Agent": _smk_user_agent(),
+        }
+    sig = (provider, base_url, api_key, proxy_url,
+           default_headers["x-opencode-session"] if default_headers else None)
     with _CHAT_CLIENT_LOCK:
         if _CHAT_CLIENT_CACHE["sig"] != sig or _CHAT_CLIENT_CACHE["client"] is None:
             http_client = httpx.Client(proxy=proxy_url) if proxy_url else None
-            _CHAT_CLIENT_CACHE["client"] = OpenAI(base_url=base_url, api_key=api_key, http_client=http_client)
+            _CHAT_CLIENT_CACHE["client"] = OpenAI(base_url=base_url, api_key=api_key,
+                                                  http_client=http_client, default_headers=default_headers)
             _CHAT_CLIENT_CACHE["sig"] = sig
         return _CHAT_CLIENT_CACHE["client"]
 
@@ -6876,21 +6907,17 @@ def save_global_settings(data):
 # ==================== GUI ПРИЛОЖЕНИЕ ====================
 
 APP_NAME = "ИИ-Агент СМК"
-APP_VERSION = "v2.7.2 Enterprise"
+APP_VERSION = "v2.7.3 Enterprise"
 APP_DEVELOPER = "Плаксунов В.Б."
 APP_PHONE = "2166"
 APP_DESCRIPTION = (
+    "2.7.3 - Провайдер OpenCode Go работает: заголовки сессии x-opencode-session + User-Agent, "
+    "канонический URL, каталог моделей Go.\n"
     "2.7.2 - Rerank: актуальный каталог моделей Cohere (api.cohere.com/v2), ошибки фетча "
     "видны в GUI, выбор модели больше не затирается.\n"
     "2.7.1 - Исправление деплоя: в exe-версии снова видны цветные иконки и подписи кнопок "
     "(иконки теперь ищутся и внутри _internal, а подписи не пропадают, если иконка недоступна); "
     "логика агента, синхронизации и инструментов не менялась.\n"
-    "2.7.0 - Удобство окон и чтение кода: все диалоговые окна (Настройки, Логи, Память, "
-    "Промпт-мастер, История, Диагностика) получили единые аккуратные отступы, настраиваемые "
-    "размеры и запоминают последний размер и место на экране; блоки кода в ответах и вставках "
-    "теперь оформлены моноширинной карточкой и больше не искажаются при перерисовке чата, "
-    "а при экспорте лога в Word сохраняют шрифт кода; логика агента, синхронизации и "
-    "инструментов не менялась.\n"
     "Полная история изменений: docs/DECISIONS.md.\n"
     "\n"
     "Корпоративный ИИ-ассистент для Системы Менеджмента Качества (СМК).\n"
@@ -7169,6 +7196,7 @@ class App(ctk.CTk):
         self.current_audio_hotkey = None
         os.makedirs(os.path.join(get_local_path(), "Sessions"), exist_ok=True)
         self.current_session_id = str(uuid.uuid4())
+        set_opencode_session_id(self.current_session_id)
         self.session_title = "Новый диалог"
 
         self.excel_max_cells_var = ctk.StringVar(value="1000")
@@ -8057,11 +8085,12 @@ class App(ctk.CTk):
             if use_proxy:
                 proxy_url = f"socks5h://{local.get('proxy_host', '127.0.0.1')}:{local.get('proxy_port', '2080')}"
             proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else None
-            headers = {"Accept": "application/json"}
+            headers = {"Accept": "application/json", "User-Agent": _smk_user_agent()}
             if api_key:
                 headers["Authorization"] = f"Bearer {api_key}"
             t0 = time.time()
-            resp = requests.get(f"{base_url.rstrip('/')}/models", headers=headers, proxies=proxies, timeout=15)
+            models_url = reg.get("catalog_url") or f"{base_url.rstrip('/')}/models"
+            resp = requests.get(models_url, headers=headers, proxies=proxies, timeout=15)
             resp.raise_for_status()
             data = resp.json()
             models = data.get("data", []) if isinstance(data, dict) else []
@@ -9958,6 +9987,7 @@ class App(ctk.CTk):
                 data = json.load(f)
 
             self.current_session_id = data.get("session_id", session_id)
+            set_opencode_session_id(self.current_session_id)
             self.session_title = data.get("title", "Новый диалог")
             self.chat_history = data.get("chat_history", [])
             self.message_counter = data.get("message_counter", 0)
@@ -10062,6 +10092,7 @@ class App(ctk.CTk):
                 self.chat_textbox.configure(state="disabled")
                 self.chat_history = []
                 self.current_session_id = str(uuid.uuid4())
+                set_opencode_session_id(self.current_session_id)
                 self.session_title = "Новый диалог"
 
         for file_path in session_files:
@@ -10181,6 +10212,7 @@ class App(ctk.CTk):
         self.after(0, self.refresh_attached_files_ui)
         self.message_counter = 0  # Сброс счетчика сообщений
         self.current_session_id = str(uuid.uuid4())
+        set_opencode_session_id(self.current_session_id)
         self.session_title = "Новый диалог"
         self.save_history()
         self.save_current_session()
@@ -10971,7 +11003,7 @@ class App(ctk.CTk):
                         else:
                             parts.append("Бесплатные модели не определены — гость ограничен моделью, установленной админом")
                 if pid == "OpenCode Go":
-                    parts.append("Работают модели: glm*, kimi*, deepseek*, longcat*, step*, mimo*, hy3/hy4")
+                    parts.append("Состав моделей каталога обновляется с сервера OpenCode (консоль → Go → Models)")
                 if pid == "CommandCode":
                     catalog = self.provider_catalogs.get(pid)
                     if isinstance(catalog, list) and catalog:
