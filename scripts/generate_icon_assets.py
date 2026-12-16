@@ -21,6 +21,7 @@ GLYPHS = {
     "clear_chat": "🧹",
     "history": "📚",
     "memory": "🧠",
+    "org": "🏭",
     "export": "💾",
     "logout": "🔑",
     "sync_db": "🔄",
