@@ -5889,11 +5889,11 @@ def reindex_memory_file(memory_file=None, source_label="agent_memory.md"):
 def get_org_context_block(local_settings):
     """v2.8.0: блок постоянного контекста организации для системного промпта.
 
-    Гейт — тумблер org_context_enabled (дефолт True). Читает Memory/org_context.md,
+    Гейт — тумблер org_context_enabled (дефолт False — пользователь решает сам). Читает Memory/org_context.md,
     режет по лимиту org_context_max_chars из global_settings. Никогда не бросает:
     отсутствие файла/пусто/ошибка чтения → пустая строка."""
     try:
-        if not (local_settings or {}).get("org_context_enabled", True):
+        if not (local_settings or {}).get("org_context_enabled", False):
             return ""
         org_file = os.path.join(get_base_path(), "Memory", "org_context.md")
         if not os.path.exists(org_file):
@@ -6864,7 +6864,7 @@ DEFAULT_LOCAL_SETTINGS = {
     "provider_llm_models": {},
     "provider_use_proxy": {},
     "custom_llm_base_url": "",
-    "org_context_enabled": True,
+    "org_context_enabled": False,
     "deep_audit_enabled": False,
     "auditor_model": "",
     "use_main_model_for_audit": True,
@@ -6957,7 +6957,7 @@ APP_PHONE = "2166"
 APP_DESCRIPTION = (
     "2.8.0 - Постоянный контекст организации: Memory/org_context.md инжектится в промпт чата, "
     "тумблер в сайдбаре, админ-редактор с шаблоном и лимитом; тумблер \"Автономное чтение файлов\" "
-    "удалён (чтение всегда автономное); глубокий аудит по умолчанию выключен для всех ролей.\n"
+    "удалён (чтение всегда автономное); тумблер контекста и глубокий аудит по умолчанию выключены для всех ролей.\n"
     "2.7.3 - Провайдер OpenCode Go работает: заголовки сессии x-opencode-session + User-Agent, "
     "канонический URL, каталог моделей Go.\n"
     "2.7.2 - Rerank: актуальный каталог моделей Cohere (api.cohere.com/v2), ошибки фетча "
@@ -7230,6 +7230,10 @@ class App(ctk.CTk):
             self.current_settings["deep_audit_enabled"] = False
             self.current_settings["deep_audit_default_off_v280"] = True
             save_local_settings(self.current_settings)
+        # v2.8.0: тумблер контекста при каждом запуске выключен — пользователь включает сам (экономия токенов)
+        if self.current_settings.get("org_context_enabled", False):
+            self.current_settings["org_context_enabled"] = False
+            save_local_settings(self.current_settings)
         self.global_settings = load_global_settings()
         # Расшифрованный ключ Cohere для Rerank (читается из Vault)
         self.cohere_api_key_decrypted = get_vault_data().get("cohere_key", "")
@@ -7356,7 +7360,7 @@ class App(ctk.CTk):
             command=toggle_org_context
         )
         self.org_context_switch.grid(row=13, column=0, padx=20, pady=4)
-        if self.current_settings.get("org_context_enabled", True):
+        if self.current_settings.get("org_context_enabled", False):
             self.org_context_switch.select()
         else:
             self.org_context_switch.deselect()
@@ -8577,7 +8581,7 @@ class App(ctk.CTk):
         # Тумблер учёта контекста организации (v2.8.0): доступен обеим ролям, без принудиловки
         if hasattr(self, "org_context_switch"):
             self.org_context_switch.configure(state="normal")
-            if self.current_settings.get("org_context_enabled", True):
+            if self.current_settings.get("org_context_enabled", False):
                 self.org_context_switch.select()
             else:
                 self.org_context_switch.deselect()
