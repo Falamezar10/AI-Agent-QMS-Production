@@ -6957,7 +6957,7 @@ APP_PHONE = "2166"
 APP_DESCRIPTION = (
     "2.8.0 - Постоянный контекст организации: Memory/org_context.md инжектится в промпт чата, "
     "тумблер в сайдбаре, админ-редактор с шаблоном и лимитом; тумблер \"Автономное чтение файлов\" "
-    "удалён (чтение всегда автономное).\n"
+    "удалён (чтение всегда автономное); глубокий аудит по умолчанию выключен для всех ролей.\n"
     "2.7.3 - Провайдер OpenCode Go работает: заголовки сессии x-opencode-session + User-Agent, "
     "канонический URL, каталог моделей Go.\n"
     "2.7.2 - Rerank: актуальный каталог моделей Cohere (api.cohere.com/v2), ошибки фетча "
@@ -7226,6 +7226,10 @@ class App(ctk.CTk):
         self.grid_rowconfigure(0, weight=1)
         
         self.current_settings = load_local_settings()
+        if not self.current_settings.get("deep_audit_default_off_v280", False):
+            self.current_settings["deep_audit_enabled"] = False
+            self.current_settings["deep_audit_default_off_v280"] = True
+            save_local_settings(self.current_settings)
         self.global_settings = load_global_settings()
         # Расшифрованный ключ Cohere для Rerank (читается из Vault)
         self.cohere_api_key_decrypted = get_vault_data().get("cohere_key", "")
@@ -7367,18 +7371,14 @@ class App(ctk.CTk):
             self.sidebar_frame,
             text="Глубокий аудит (Рефлексия)",
             font=ctk.CTkFont(size=11),
-            command=toggle_deep_audit
+            command=toggle_deep_audit,
+            width=216
         )
         self.deep_audit_switch.grid(row=14, column=0, padx=20, pady=4)
         if self.current_settings.get("deep_audit_enabled", False):
             self.deep_audit_switch.select()
         else:
             self.deep_audit_switch.deselect()
-        # Гость: глубокий аудит обязателен — принудительно включаем
-        if self.current_role == "guest":
-            self.deep_audit_switch.select()
-            self.current_settings["deep_audit_enabled"] = True
-            save_local_settings(self.current_settings)
         # --------------------------------------------
 
         self.update_ui_for_role()
@@ -8581,19 +8581,13 @@ class App(ctk.CTk):
                 self.org_context_switch.select()
             else:
                 self.org_context_switch.deselect()
-        # Управление тумблером глубокого аудита
+        # Тумблер глубокого аудита: доступен обеим ролям, по умолчанию выключен
         if hasattr(self, "deep_audit_switch"):
-            if is_admin:
-                self.deep_audit_switch.configure(state="normal")
-                if self.current_settings.get("deep_audit_enabled", False):
-                    self.deep_audit_switch.select()
-                else:
-                    self.deep_audit_switch.deselect()
+            self.deep_audit_switch.configure(state="normal")
+            if self.current_settings.get("deep_audit_enabled", False):
+                self.deep_audit_switch.select()
             else:
-                self.deep_audit_switch.select()  # У гостя глубокий аудит включён по умолчанию
-                self.current_settings["deep_audit_enabled"] = True  # Синхронизируем настройку
-                save_local_settings(self.current_settings)
-                self.deep_audit_switch.configure(state="normal")  # Гость может выключить вручную
+                self.deep_audit_switch.deselect()
 
     def get_excel_params(self):
         if getattr(self, "current_role", "guest") == "Гость":
