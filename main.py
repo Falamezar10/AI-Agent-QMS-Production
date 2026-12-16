@@ -133,6 +133,7 @@ _ICON_EMOJI = {
     "clear_chat": "🧹",
     "history": "📚",
     "memory": "🧠",
+    "org": "🏭",
     "export": "💾",
     "logout": "🔑",
     "sync_db": "🔄",
@@ -5858,10 +5859,10 @@ def search_wikipedia_tool(query):
     except Exception as e:
         return f"Ошибка поиска в Википедии: {str(e)}"
 
-def reindex_memory_file(memory_file=None):
-    """Переиндексация Memory/agent_memory.md в Chroma: delete всех чанков файла + upsert заново.
+def reindex_memory_file(memory_file=None, source_label="agent_memory.md"):
+    """Переиндексация Memory/agent_memory.md (или org_context.md) в Chroma: delete всех чанков файла + upsert заново.
 
-    Общий код для инструментов памяти (memorize_important_fact/forget_fact) и GUI-редактора.
+    Общий код для инструментов памяти (memorize_important_fact/forget_fact) и GUI-редакторов.
     Возвращает статус-строку («Память переиндексирована (N чанков).»); при ошибке бросает
     исключение наверх — вызывающие решают, какую ошибку показать (у инструментов свои
     прежние тексты ошибок)."""
@@ -5880,10 +5881,52 @@ def reindex_memory_file(memory_file=None):
     chunks = chunk_text(text)
     if chunks:
         ids = [f"{memory_file}_chunk_{j}" for j in range(len(chunks))]
-        metadatas = [{"source": "agent_memory.md", "file_path": memory_file} for _ in chunks]
+        metadatas = [{"source": source_label, "file_path": memory_file} for _ in chunks]
         collection.upsert(documents=chunks, ids=ids, metadatas=metadatas)
 
     return f"Память переиндексирована ({len(chunks)} чанков)."
+
+def get_org_context_block(local_settings):
+    """v2.8.0: блок постоянного контекста организации для системного промпта.
+
+    Гейт — тумблер org_context_enabled (дефолт True). Читает Memory/org_context.md,
+    режет по лимиту org_context_max_chars из global_settings. Никогда не бросает:
+    отсутствие файла/пусто/ошибка чтения → пустая строка."""
+    try:
+        if not (local_settings or {}).get("org_context_enabled", True):
+            return ""
+        org_file = os.path.join(get_base_path(), "Memory", "org_context.md")
+        if not os.path.exists(org_file):
+            return ""
+        try:
+            with open(org_file, "r", encoding="utf-8") as f:
+                content = f.read()
+        except Exception as e:
+            log_ui.warning("Контекст организации: ошибка чтения %s: %s", org_file, e)
+            return ""
+        if not content.strip():
+            return ""
+        try:
+            cap = int(load_global_settings().get("org_context_max_chars", 6000))
+        except Exception:
+            cap = 6000
+        if cap < 1:
+            cap = 6000
+        if len(content) > cap:
+            log_ui.warning("Контекст организации: файл %d симв. превышает лимит %d — обрезан", len(content), cap)
+            content = content[:cap] + f"\n[…обрезано: файл превышает текущий лимит {cap} симв.]"
+        return (
+            "\n\n[КОНТЕКСТ ОРГАНИЗАЦИИ — ПОСТОЯННЫЙ]: Ниже — утверждённый администратором постоянный контекст организации "
+            "(название, профиль, продукция, процессы, должности, подрядчики, ИТ-системы). Считай его установленными "
+            "фактами о компании. Если вопрос касается организации и этого контекста ДОСТАТОЧНО для полного ответа — "
+            "отвечай, опираясь на него, без обращения к инструментам. Если контекста НЕДОСТАТОЧНО для полного ответа — "
+            "действуй по обычному алгоритму (ШАГ 1 и далее: поиск по базе, уточнения у пользователя). Если этот контекст "
+            "ПРОТИВОРЕЧИТ найденному в базе знаний документу — приоритет у документа; обязательно сообщи пользователю о расхождении."
+            f"\n\n{content}"
+        )
+    except Exception as e:
+        log_ui.warning("Контекст организации: не удалось сформировать блок: %s", e)
+        return ""
 
 def memorize_important_fact(fact):
     try:
@@ -6821,7 +6864,7 @@ DEFAULT_LOCAL_SETTINGS = {
     "provider_llm_models": {},
     "provider_use_proxy": {},
     "custom_llm_base_url": "",
-    "auto_read_files": True,
+    "org_context_enabled": True,
     "deep_audit_enabled": False,
     "auditor_model": "",
     "use_main_model_for_audit": True,
@@ -6862,7 +6905,8 @@ DEFAULT_GLOBAL_SETTINGS = {
     "graph_rag_max_fails": 5,
     "graph_rag_autorepair_enabled": True,
     "graph_rag_autorepair_every": 10,
-    "graph_rag_autorepair_max_files": 5
+    "graph_rag_autorepair_max_files": 5,
+    "org_context_max_chars": 6000
 }
 
 def load_local_settings():
@@ -6907,17 +6951,17 @@ def save_global_settings(data):
 # ==================== GUI ПРИЛОЖЕНИЕ ====================
 
 APP_NAME = "ИИ-Агент СМК"
-APP_VERSION = "v2.7.3 Enterprise"
+APP_VERSION = "v2.8.0 Enterprise"
 APP_DEVELOPER = "Плаксунов В.Б."
 APP_PHONE = "2166"
 APP_DESCRIPTION = (
+    "2.8.0 - Постоянный контекст организации: Memory/org_context.md инжектится в промпт чата, "
+    "тумблер в сайдбаре, админ-редактор с шаблоном и лимитом; тумблер \"Автономное чтение файлов\" "
+    "удалён (чтение всегда автономное).\n"
     "2.7.3 - Провайдер OpenCode Go работает: заголовки сессии x-opencode-session + User-Agent, "
     "канонический URL, каталог моделей Go.\n"
     "2.7.2 - Rerank: актуальный каталог моделей Cohere (api.cohere.com/v2), ошибки фетча "
     "видны в GUI, выбор модели больше не затирается.\n"
-    "2.7.1 - Исправление деплоя: в exe-версии снова видны цветные иконки и подписи кнопок "
-    "(иконки теперь ищутся и внутри _internal, а подписи не пропадают, если иконка недоступна); "
-    "логика агента, синхронизации и инструментов не менялась.\n"
     "Полная история изменений: docs/DECISIONS.md.\n"
     "\n"
     "Корпоративный ИИ-ассистент для Системы Менеджмента Качества (СМК).\n"
@@ -7232,9 +7276,9 @@ class App(ctk.CTk):
         # v2.5.3: сайдбар фиксированной ширины (280px по фидбеку: «резиновые» 200px обрезали кнопки и текст);
         # длинные названия файлов при синхронизации переносятся в строках, не растягивая колонку
         self.sidebar_frame.grid_propagate(False)
-        # v2.6.0: резиновым делаем пустой spacer-ряд 14 перед статус-блоком (вес раньше висел на ряде
+        # v2.6.0: резиновым делаем пустой spacer-ряд 15 перед статус-блоком (вес раньше висел на ряде
         # кнопки «Экспорт» — при высоких окнах «плыла» вся композиция секций)
-        self.sidebar_frame.grid_rowconfigure(14, weight=1)
+        self.sidebar_frame.grid_rowconfigure(15, weight=1)
 
         # v2.6.0: заголовки секций сайдбара
         def _sidebar_heading(text):
@@ -7281,28 +7325,37 @@ class App(ctk.CTk):
         )
         self.memory_btn.grid(row=9, column=0, padx=20, pady=4)
 
+        # v2.8.0: редактор постоянного контекста организации (admin; гейт видимости — в update_ui_for_role)
+        self.org_btn = self._icon_button(
+            self.sidebar_frame, "org", "Контекст организации", self.open_org_context_manager, width=240
+        )
+        self.org_btn.grid(row=10, column=0, padx=20, pady=4)
+
         self.auth_btn = self._icon_button(
             self.sidebar_frame, "logout", "Войти как Админ", self.prompt_auth, width=240,
             fg_color=_UI_COLORS["steel"], hover_color=_UI_COLORS["steel_hover"]
         )
-        self.auth_btn.grid(row=10, column=0, padx=20, pady=4)
+        self.auth_btn.grid(row=11, column=0, padx=20, pady=4)
 
         self.sidebar_head_modes = _sidebar_heading("РЕЖИМЫ")
-        self.sidebar_head_modes.grid(row=11, column=0, padx=24, pady=(12, 4), sticky="ew")
+        self.sidebar_head_modes.grid(row=12, column=0, padx=24, pady=(12, 4), sticky="ew")
 
-        # --- Тумблер автономного чтения ---
-        def toggle_auto_read():
-            if getattr(self, "current_role", "guest") == "admin":
-                self.current_settings["auto_read_files"] = self.auto_read_switch.get() == 1
-                save_local_settings(self.current_settings)
+        # --- Тумблер учёта контекста организации (v2.8.0) ---
+        def toggle_org_context():
+            self.current_settings["org_context_enabled"] = self.org_context_switch.get() == 1
+            save_local_settings(self.current_settings)
 
-        self.auto_read_switch = ctk.CTkSwitch(
+        self.org_context_switch = ctk.CTkSwitch(
             self.sidebar_frame,
-            text="Автономное чтение файлов",
+            text="Учитывать контекст организации",
             font=ctk.CTkFont(size=11),
-            command=toggle_auto_read
+            command=toggle_org_context
         )
-        self.auto_read_switch.grid(row=12, column=0, padx=20, pady=4)
+        self.org_context_switch.grid(row=13, column=0, padx=20, pady=4)
+        if self.current_settings.get("org_context_enabled", True):
+            self.org_context_switch.select()
+        else:
+            self.org_context_switch.deselect()
         # ----------------------------------------
 
         # --- Тумблер глубокого аудита (Рефлексия) ---
@@ -7316,7 +7369,7 @@ class App(ctk.CTk):
             font=ctk.CTkFont(size=11),
             command=toggle_deep_audit
         )
-        self.deep_audit_switch.grid(row=13, column=0, padx=20, pady=4)
+        self.deep_audit_switch.grid(row=14, column=0, padx=20, pady=4)
         if self.current_settings.get("deep_audit_enabled", False):
             self.deep_audit_switch.select()
         else:
@@ -7330,23 +7383,23 @@ class App(ctk.CTk):
 
         self.update_ui_for_role()
 
-        # row 14 — пустой spacer (единственный weight в сайдбаре)
+        # row 15 — пустой spacer (единственный weight в сайдбаре)
         self.sidebar_hairline = ctk.CTkFrame(self.sidebar_frame, height=1, fg_color=_UI_COLORS["separator"], corner_radius=0)
-        self.sidebar_hairline.grid(row=15, column=0, padx=20, pady=(0, 8), sticky="ew")
+        self.sidebar_hairline.grid(row=16, column=0, padx=20, pady=(0, 8), sticky="ew")
 
         self.progress_bar = ctk.CTkProgressBar(self.sidebar_frame)
-        self.progress_bar.grid(row=16, column=0, padx=20, pady=(0, 4), sticky="ew")
+        self.progress_bar.grid(row=17, column=0, padx=20, pady=(0, 4), sticky="ew")
         self.progress_bar.set(0)
 
         self.file_progress_label = ctk.CTkLabel(self.sidebar_frame, text="Ожидание синхронизации", font=ctk.CTkFont(size=11), wraplength=240)
-        self.file_progress_label.grid(row=17, column=0, padx=20, pady=(0, 6))
+        self.file_progress_label.grid(row=18, column=0, padx=20, pady=(0, 6))
 
         self.status_label = ctk.CTkLabel(self.sidebar_frame, text="Загрузка...", font=ctk.CTkFont(size=12), wraplength=240)
-        self.status_label.grid(row=18, column=0, padx=20, pady=(0, 5))
+        self.status_label.grid(row=19, column=0, padx=20, pady=(0, 5))
 
         # Индикатор прогресса построения графа связей (обновляется фоновым пауком)
         self.graph_status_label = ctk.CTkLabel(self.sidebar_frame, text="", font=ctk.CTkFont(size=11), text_color=_UI_COLORS["info_text"], wraplength=240)
-        self.graph_status_label.grid(row=19, column=0, padx=20, pady=(0, 12))
+        self.graph_status_label.grid(row=20, column=0, padx=20, pady=(0, 12))
         
         self.chat_frame = ctk.CTkFrame(self)
         self.chat_frame.grid(row=0, column=1, padx=10, pady=10, sticky="nsew")
@@ -8493,6 +8546,12 @@ class App(ctk.CTk):
                 self.memory_btn.grid()
             else:
                 self.memory_btn.grid_remove()
+        # v2.8.0: кнопка «Контекст организации» — только для админа
+        if hasattr(self, "org_btn"):
+            if is_admin:
+                self.org_btn.grid()
+            else:
+                self.org_btn.grid_remove()
         if hasattr(self, "auth_btn"):
             self.auth_btn.configure(
                 text=("Выйти (Админ)" if is_admin else "Войти как Админ") if self._icon("logout") else
@@ -8515,17 +8574,13 @@ class App(ctk.CTk):
                     except Exception:
                         pass
                 self._clear_cyr_accel_route()
-        # Управление тумблером автономного чтения
-        if hasattr(self, "auto_read_switch"):
-            if is_admin:
-                self.auto_read_switch.configure(state="normal")
-                if self.current_settings.get("auto_read_files", True):
-                    self.auto_read_switch.select()
-                else:
-                    self.auto_read_switch.deselect()
+        # Тумблер учёта контекста организации (v2.8.0): доступен обеим ролям, без принудиловки
+        if hasattr(self, "org_context_switch"):
+            self.org_context_switch.configure(state="normal")
+            if self.current_settings.get("org_context_enabled", True):
+                self.org_context_switch.select()
             else:
-                self.auto_read_switch.select()  # У гостя всегда включено
-                self.auto_read_switch.configure(state="disabled")
+                self.org_context_switch.deselect()
         # Управление тумблером глубокого аудита
         if hasattr(self, "deep_audit_switch"):
             if is_admin:
@@ -12098,6 +12153,305 @@ class App(ctk.CTk):
 
         reload_from_file(initial=True)
 
+    # ==================== КОНТЕКСТ ОРГАНИЗАЦИИ (v2.8.0) ====================
+    def open_org_context_manager(self):
+        """Окно «Контекст организации» (админ): редактор Memory/org_context.md
+        с шаблоном, лимитом символов, страховочными копиями и переиндексацией."""
+        # Антидубль: окно ещё открыто — поднимем существующее вместо создания нового
+        existing = getattr(self, "_org_window", None)
+        try:
+            if existing is not None and existing.winfo_exists():
+                existing.deiconify()
+                existing.lift()
+                existing.focus_force()
+                return
+        except Exception:
+            self._org_window = None
+
+        org_dir = os.path.join(get_base_path(), "Memory")
+        org_file = os.path.join(org_dir, "org_context.md")
+
+        win = self._open_tpl_window("Контекст организации", "org_context", "920x640", (700, 420))
+        self._org_window = win
+
+        state = {"mtime": None, "snapshot": "", "confirm": None,
+                 "confirmed_empty": False, "confirmed_mtime": False}
+
+        template_text = """# Контекст организации
+
+## Организация
+- Название: 
+- Профиль: 
+
+## Область действия СМК
+- 
+
+## Производимая продукция
+- 
+
+## Производственные и технологические процессы
+- 
+
+## Постоянные должности
+- Представитель руководства по качеству: 
+- 
+
+## Работа с подрядчиками
+- 
+
+## ERP и ИТ-системы
+- 
+"""
+
+        def _read_file_text():
+            if os.path.exists(org_file):
+                with open(org_file, "r", encoding="utf-8") as f:
+                    return f.read()
+            return ""
+
+        textbox = ctk.CTkTextbox(win, wrap="word", font=ctk.CTkFont(size=13))
+        try:
+            textbox.configure(undo=True)
+        except Exception:
+            pass
+
+        status_label = ctk.CTkLabel(win, text="", font=ctk.CTkFont(size=12), justify="left", anchor="w")
+
+        toolbar = ctk.CTkFrame(win, fg_color="transparent")
+        toolbar.pack(fill="x", padx=16, pady=(12, 2))
+
+        toolbar2 = ctk.CTkFrame(win, fg_color="transparent")
+        toolbar2.pack(fill="x", padx=16, pady=(2, 2))
+        status_label.pack(fill="x", padx=16)
+        textbox.pack(fill="both", expand=True, padx=16, pady=(2, 12))
+
+        def _set_status(msg, color=None):
+            if color:
+                status_label.configure(text=msg, text_color=color)
+            else:
+                status_label.configure(text=msg)
+            log_ui.info("Контекст организации: %s", msg)
+
+        def _get_limit():
+            try:
+                return int(self.global_settings.get("org_context_max_chars", 6000))
+            except Exception:
+                return 6000
+
+        def _update_counter():
+            try:
+                limit = _get_limit()
+                n = len(textbox.get("1.0", "end-1c"))
+                counter_label.configure(
+                    text=f"Символов: {n} / {limit}",
+                    text_color=_UI_COLORS["warn_text"] if n > limit else _UI_COLORS["system_text"],
+                )
+            except Exception:
+                pass
+
+        def _on_text_changed(event=None):
+            _update_counter()
+
+        def reload_from_file(initial=False):
+            """Загрузка/перезагрузка текста редактора из файла (правки сбрасываются)."""
+            try:
+                disk_text = _read_file_text()
+            except Exception as e:
+                _set_status(f"Ошибка чтения файла контекста: {e}", _UI_COLORS["error_text"])
+                return
+            if not initial and textbox.get("1.0", "end-1c") != state["snapshot"]:
+                if state["confirm"] != "reload":
+                    state["confirm"] = "reload"
+                    _set_status("В редакторе есть несохранённые правки — перезагрузка их уничтожит. "
+                                "Нажмите «🔄 Перезагрузить» ещё раз для подтверждения.", _UI_COLORS["warn_text"])
+                    return
+            state["confirm"] = None
+            textbox.configure(state="normal")
+            textbox.delete("1.0", "end")
+            textbox.insert("1.0", disk_text)
+            state["snapshot"] = disk_text
+            try:
+                state["mtime"] = os.path.getmtime(org_file) if os.path.exists(org_file) else None
+            except Exception:
+                state["mtime"] = None
+            _update_counter()
+            if initial and not os.path.exists(org_file):
+                _set_status('Файла ещё нет — начните с кнопки "Вставить шаблон".', _UI_COLORS["info_text"])
+            else:
+                _set_status("Редактор загружен из файла контекста.")
+
+        def insert_template():
+            editor_text = textbox.get("1.0", "end-1c")
+            if editor_text.strip() and state["confirm"] != "template":
+                state["confirm"] = "template"
+                _set_status("В редакторе есть текст — вставка шаблона его заменит. "
+                            "Нажмите «📋 Вставить шаблон» ещё раз для подтверждения.", _UI_COLORS["warn_text"])
+                return
+            state["confirm"] = None
+            textbox.configure(state="normal")
+            textbox.delete("1.0", "end")
+            textbox.insert("1.0", template_text)
+            _update_counter()
+            _set_status("Шаблон вставлен в редактор. Заполните и нажмите «💾 Сохранить и переиндексировать».")
+
+        def open_org_folder():
+            try:
+                os.makedirs(org_dir, exist_ok=True)
+                os.startfile(org_dir)
+            except Exception as e:
+                _set_status(f"Не удалось открыть папку Memory: {e}", _UI_COLORS["error_text"])
+
+        def save_limit():
+            raw = limit_entry.get().strip()
+            try:
+                val = int(raw)
+            except Exception:
+                _set_status("Лимит должен быть целым числом 500–50000 симв.", _UI_COLORS["warn_text"])
+                return
+            val = max(500, min(50000, val))
+            limit_entry.delete(0, "end")
+            limit_entry.insert(0, str(val))
+            self.global_settings["org_context_max_chars"] = val
+            save_global_settings(self.global_settings)
+            _update_counter()
+            _set_status(f"Лимит сохранён: {val} симв.", _UI_COLORS["info_text"])
+
+        def _on_limit_enter(event=None):
+            save_limit()
+            return "break"
+
+        def do_save():
+            editor_text = textbox.get("1.0", "end-1c")
+            state["confirm"] = None
+            # Guard 0: пустой текст — осознанная очистка (двухшаговое подтверждение)
+            if not editor_text.strip() and not state.get("confirmed_empty", False):
+                state["confirmed_empty"] = True
+                _set_status("Файл контекста станет полностью пустым. Нажмите «💾 Сохранить и переиндексировать» "
+                            "ещё раз, чтобы подтвердить осознанную очистку.", _UI_COLORS["warn_text"])
+                return
+            # Guard 1: файл изменился внешне с момента загрузки
+            try:
+                current_mtime = os.path.getmtime(org_file) if os.path.exists(org_file) else None
+            except Exception:
+                current_mtime = None
+            if current_mtime != state["mtime"] and not state.get("confirmed_mtime", False):
+                state["confirmed_mtime"] = True
+                _set_status("Файл контекста изменён внешне с момента открытия — повторное нажатие перезапишет "
+                            "изменения. Нажмите «💾 Сохранить и переиндексировать» ещё раз для подтверждения.",
+                            _UI_COLORS["warn_text"])
+                return
+            state["confirmed_empty"] = False
+            state["confirmed_mtime"] = False
+            # Guard 2: превышение лимита — отказ без двухшага (сократить текст или поднять лимит)
+            limit = _get_limit()
+            if len(editor_text) > limit:
+                _set_status(f"Контекст превышает лимит {limit} симв. — сократите текст или поднимите лимит",
+                            _UI_COLORS["warn_text"])
+                return
+            # Страховочная копия текущего файла + ротация (хранить 10)
+            try:
+                if os.path.exists(org_file):
+                    backup_dir = os.path.join(get_base_path(), ".cache", "org_context_backup")
+                    os.makedirs(backup_dir, exist_ok=True)
+                    ts = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+                    shutil.copy2(org_file, os.path.join(backup_dir, f"org_context_{ts}.md"))
+                    backups = sorted(
+                        os.path.join(backup_dir, n) for n in os.listdir(backup_dir)
+                        if n.startswith("org_context_") and n.endswith(".md")
+                    )
+                    for old in backups[:-10]:
+                        try:
+                            os.remove(old)
+                        except Exception:
+                            pass
+            except Exception as e:
+                log_ui.warning("Контекст организации: не удалось сделать страховочную копию: %s", e)
+            # Атомарная запись: временный файл рядом + os.replace
+            try:
+                os.makedirs(org_dir, exist_ok=True)
+                tmp_path = org_file + ".tmp"
+                with open(tmp_path, "w", encoding="utf-8") as f:
+                    f.write(editor_text)
+                os.replace(tmp_path, org_file)
+            except Exception as e:
+                log_ui.error("Контекст организации: ошибка записи файла: %s", e)
+                _set_status(f"Ошибка записи файла контекста: {e}", _UI_COLORS["error_text"])
+                return
+            try:
+                state["mtime"] = os.path.getmtime(org_file)
+            except Exception:
+                state["mtime"] = None
+            state["snapshot"] = editor_text
+            log_ui.info("Контекст организации: файл записан атомарно (os.replace), снапшот обновлён")
+            if _sync_in_flight():
+                _set_status("Файл сохранён; переиндексация выполнится при ближайшей синхронизации "
+                            "автоматически (файл изменён).", _UI_COLORS["info_text"])
+                return
+            save_btn.configure(state="disabled")
+            _set_status("Переиндексация контекста организации...")
+            threading.Thread(target=_do_reindex, daemon=True).start()
+
+        def _do_reindex():
+            color = _UI_COLORS["ok_text"]
+            try:
+                if _sync_in_flight():
+                    msg = "Файл сохранён; переиндексация выполнится при ближайшей синхронизации автоматически (файл изменён)."
+                    color = _UI_COLORS["info_text"]
+                else:
+                    msg = reindex_memory_file(org_file, source_label="org_context.md")
+            except Exception as e:
+                msg = f"Ошибка переиндексации контекста организации: {e}"
+                color = _UI_COLORS["error_text"]
+                log_ui.error("Контекст организации: %s", msg)
+
+            def _finish():
+                try:
+                    save_btn.configure(state="normal")
+                except Exception:
+                    pass
+                _set_status(msg, color)
+            self.after(0, _finish)
+
+        save_btn = self._icon_button(toolbar, "export", "Сохранить и переиндексировать", do_save,
+                                     fg_color=_UI_COLORS["success"], hover_color=_UI_COLORS["success_hover"])
+        save_btn.pack(side="left", padx=(0, 8))
+
+        reload_btn = self._icon_button(toolbar, "sync_db", "Перезагрузить", reload_from_file)
+        reload_btn.pack(side="left", padx=(0, 8))
+
+        template_btn = self._icon_button(toolbar, "logs", "Вставить шаблон", insert_template)
+        template_btn.pack(side="left", padx=(0, 8))
+
+        folder_btn = self._icon_button(toolbar, "folder", "Открыть папку Memory", open_org_folder)
+        folder_btn.pack(side="right")
+
+        limit_label = ctk.CTkLabel(toolbar2, text="Лимит:")
+        limit_label.pack(side="left", padx=(0, 6))
+
+        limit_entry = ctk.CTkEntry(toolbar2, width=80)
+        limit_entry.insert(0, str(_get_limit()))
+        limit_entry.pack(side="left", padx=(0, 4))
+        limit_entry.bind("<Return>", _on_limit_enter)
+
+        limit_suffix = ctk.CTkLabel(toolbar2, text="симв.")
+        limit_suffix.pack(side="left", padx=(0, 6))
+
+        limit_btn = ctk.CTkButton(toolbar2, text="OK", command=save_limit, width=50)
+        limit_btn.pack(side="left")
+
+        counter_label = ctk.CTkLabel(toolbar2, text="Символов: 0 / 0", font=ctk.CTkFont(size=12),
+                                     text_color=_UI_COLORS["system_text"])
+        counter_label.pack(side="right")
+
+        textbox.bind("<KeyRelease>", _on_text_changed)
+
+        def _on_close():
+            self._org_window = None
+            win.destroy()
+        win.protocol("WM_DELETE_WINDOW", _on_close)
+
+        reload_from_file(initial=True)
+
     # ==================== ПРОСМОТРЩИК ЛОГОВ ====================
     def open_log_viewer(self):
         """Окно просмотра логов: хвост файла, фильтры по уровню/модулю, автообновление раз в 3 сек."""
@@ -13082,21 +13436,10 @@ class App(ctk.CTk):
             "ШАГ 10. ОБРАБОТКА ВЛОЖЕНИЙ: Если в контексте или тексте документа ты видишь якорь вида [Вложение: путь_к_файлу], СТРОГО ЗАПРЕЩЕНО выдумывать или гадать о содержимом этого файла. Ты должен написать пользователю: 'К данному документу прикреплен файл <имя файла>. Хотите, я прочитаю его содержимое?'. Если пользователь отвечает согласием (да, давай, читай и т.д.), немедленно используй инструмент read_local_file, передав ему путь из якоря (например, attachments/abc123_имя_файла.doc). Имя файла передавайте ТОЛЬКО как в якоре [Вложение: ...] или как в списке tool 'list_available_files'; НЕ реконструируйте URL вики и не исправляйте имя наугад — read_local_file сам разрешит имя в фактический файл и подскажет корректное написание.\n"
         )
 
-        # --- КОНТРОЛЬ АВТОНОМНОГО ЧТЕНИЯ ---
-        is_auto_read = True
-        if getattr(self, "current_role", "guest") == "admin":
-            is_auto_read = self.current_settings.get("auto_read_files", True)
-            
-        if not is_auto_read:
-            system_prompt += (
-                "\n\n[КРИТИЧЕСКОЕ ОГРАНИЧЕНИЕ]: РЕЖИМ АВТОНОМНОГО ЧТЕНИЯ ОТКЛЮЧЕН!\n"
-                "Тебе КАТЕГОРИЧЕСКИ ЗАПРЕЩАЕТСЯ вызывать инструмент `read_local_file` по своей инициативе для чтения текста документов. Это ПРИКАЗ! За нарушение этого правила тебе начисляются штрафные очки дефектации. Если сразу не можешь найти нужную информацию на вопрос пользователя, то делй несколько запросов в базу без обращения к чтению файлов.\n"
-                "Если для точного ответа тебе необходимо прочитать файл целиком и вызвать функцию `read_local_file`, ты ОБЯЗАТЕЛЬНО должен:\n"
-                "1. Сказать пользователю, в каком файле может быть ответ.\n"
-                "2. Явно спросить: 'Мне прочитать файл [ИМЯ_ФАЙЛА] целиком?'\n"
-                "3. ДОЖДАТЬСЯ ответа пользователя ('Да', 'Разрешаю' и т.д.) и только после этого вызывать 'read_local_file'."
-            )
-        # -----------------------------------
+        # v2.8.0: постоянный контекст организации (гейт — тумблер org_context_enabled)
+        org_block = get_org_context_block(self.current_settings)
+        if org_block:
+            system_prompt += org_block
         
         # Инъекция информации о прикрепленных файлах в системный промпт
         if getattr(self, "chat_attachments_dict", {}):
